@@ -87,6 +87,10 @@ async fn cancel_unanswered(partition_key: Partition, task_id: String) {
 }
 
 impl Call {
+    fn publisher(&self, request_id: &str) -> Option<&door::stream::Publisher> {
+        self.handlers.get(request_id)?.publisher.as_deref()
+    }
+
     fn run(&mut self) -> Result<&mut Run, StorageError> {
         self.run.as_mut().ok_or_else(|| StorageError::Invalid("no A2A run is open".into()))
     }
@@ -458,7 +462,24 @@ impl Turn {
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
             Operation::Commit { answer_task, lease, drained_id } => {
-                call.commit(CommitOptions { answer_task, lease, drained_id }).await?
+                let committed =
+                    call.commit(CommitOptions { answer_task, lease, drained_id }).await?;
+                if lease == LeaseAfterCommit::Keep
+                    && let Completion::Committed { task: Some(task), .. } = &committed
+                    && lk_agents_core::a2a::task::machine::answered(task)
+                    // InputRequired ends the exchange even when a sibling tool still runs.
+                    && (!machine.reporting_progress()
+                        || task.status != lk_agents_abi::storage::TaskState::Working)
+                {
+                    let publisher = match machine.reporting_request() {
+                        Some(id) => call.publisher(id),
+                        None => self.publisher.as_deref(),
+                    };
+                    if let Some(publisher) = publisher {
+                        publisher.committed(task).await;
+                    }
+                }
+                committed
             }
             Operation::Abandon { outcome, reason } => {
                 self.close_handler(call).await;
@@ -611,17 +632,19 @@ impl Turn {
         let cx = telemetry::Cx::NONE.continuing(self.span);
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
-        call.handlers.insert(
-            id.clone(),
-            Handler::open_managed(
-                host,
-                cx,
-                host_ctx,
-                policy,
-                call.managed.clone(),
-                call.spawner.clone(),
-            ),
+        let mut handler = Handler::open_managed(
+            host,
+            cx,
+            host_ctx,
+            policy,
+            call.managed.clone(),
+            call.spawner.clone(),
         );
+        if policy == Policy::Live && handle.endpoint == self.endpoint {
+            handler.publisher =
+                self.publisher.as_ref().and_then(|p| p.for_receipt(&handle.receipt_id));
+        }
+        call.handlers.insert(id.clone(), handler);
         call.handler_id = Some(id);
         Ok(Completion::Done)
     }
