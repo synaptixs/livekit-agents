@@ -332,6 +332,9 @@ enum Phase {
         wake: PollWake,
     },
     Inbox,
+    WatchWorkingInbox,
+    /// Dispose of the recovery run before the watcher can try for the lease again.
+    RetryRecovery,
     Release,
     Refused,
     /// Failing tasks ([`Failing`]) between two phases.
@@ -632,6 +635,14 @@ impl TaskMachine {
                 == self.message.task_id.as_deref()
     }
 
+    fn observe_continuation(&mut self, receipt: &TaskRow) -> Operation {
+        self.task_id = receipt.data.metadata[MERGED_INTO_KEY]
+            .as_str()
+            .expect("a checked continuation target")
+            .to_owned();
+        self.observe()
+    }
+
     fn observe(&mut self) -> Operation {
         self.phase = Phase::Observe;
         Operation::ReadTask(self.task_id.clone())
@@ -716,8 +727,12 @@ impl TaskMachine {
                 self.on_run_failure(completion)
             }
             Phase::Uncertain | Phase::Answer { .. } => self.on_answered(completion),
+            Phase::RetryRecovery => match completion {
+                Completion::Done => Ok(self.poll(now)),
+                other => Err(self.unexpected(other)),
+            },
             Phase::Observe => self.on_observed(completion, now),
-            Phase::Inbox => self.on_inbox(completion, now),
+            Phase::Inbox | Phase::WatchWorkingInbox => self.on_inbox(completion, now),
             Phase::Release => self.on_released(completion),
             Phase::Refused => self.on_refused(completion),
             Phase::New | Phase::Debounce { .. } | Phase::Poll { .. } | Phase::Finished => {
@@ -739,6 +754,10 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) => {
                 self.task_id = row.task_id.clone();
+                // A completed continuation receipt can point to work that still needs recovery.
+                if self.continued_elsewhere(&row) {
+                    return Ok(Some(self.observe_continuation(&row)));
+                }
                 if answered(&row) {
                     let answer = Answer::row(row.task_id.clone(), Some(row), None);
                     return Err(Finish::Answer(Box::new(answer)));
@@ -995,13 +1014,7 @@ impl TaskMachine {
     ) -> Result<Option<Operation>, Finish> {
         let row = match completion {
             Completion::Task(Some(row)) if self.continued_elsewhere(&row) => {
-                // Under live the response to a continuation is the task it names, once that
-                // task settles; its own receipt only points there.
-                self.task_id = row.data.metadata[MERGED_INTO_KEY]
-                    .as_str()
-                    .expect("a checked continuation target")
-                    .to_owned();
-                return Ok(Some(self.observe()));
+                return Ok(Some(self.observe_continuation(&row)));
             }
             Completion::Task(Some(row)) if answered(&row) => {
                 let answer =
@@ -1019,13 +1032,16 @@ impl TaskMachine {
         let submitted = row.as_ref().is_some_and(|r| r.status == TaskState::Submitted);
         let gone = now + self.debounce + self.wait_timeout + PARTITION_POLL_PAUSE;
         self.waiter_gone_at = submitted.then(|| self.waiter_gone_at.unwrap_or(gone));
+        let working = row.as_ref().is_some_and(|r| r.status == TaskState::Working);
         if matches!(self.policy, Policy::Batch | Policy::Live) {
+            // A live owner can also drain messages from a batch channel.
+            if working {
+                self.phase = Phase::WatchWorkingInbox;
+                return Ok(Some(Operation::ReadInbox));
+            }
             return Ok(Some(self.read_inbox()));
         }
-        if row.as_ref().is_some_and(|r| r.status == TaskState::Working)
-            && self.policy != Policy::Concurrent
-        {
-            // the row's holder may have died: whoever takes the partition fails it
+        if working && self.policy != Policy::Concurrent {
             return Ok(Some(self.recovery_open(Recovery::Orphans)));
         }
         Ok(self.poll(now))
